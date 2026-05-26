@@ -179,9 +179,19 @@ def get_reddit_json(path: str, timeout: int = DEFAULT_TIMEOUT, retries: int = MA
 
     url = f"https://www.reddit.com{path}?raw_json=1"
 
+    # Use rotating User-Agent for Reddit to avoid VPS IP anti-bot blocks
+    from . import reddit_public
     headers = {
-        "User-Agent": USER_AGENT,
+        "User-Agent": reddit_public._random_ua(),
         "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
     }
 
-    return get(url, headers=headers, timeout=timeout, retries=retries)
+    try:
+        return get(url, headers=headers, timeout=timeout, retries=retries)
+    except HTTPError:
+        # Try old.reddit.com as fallback (different CDN, less aggressive blocking)
+        old_url = f"https://old.reddit.com{path}?raw_json=1"
+        log(f"Trying old.reddit.com fallback: {old_url}")
+        headers["User-Agent"] = reddit_public._random_ua()
+        return get(old_url, headers=headers, timeout=timeout, retries=retries)

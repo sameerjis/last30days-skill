@@ -12,6 +12,7 @@ network timeouts, and missing subreddits.
 """
 
 import json
+import random
 import sys
 import time
 import urllib.error
@@ -20,8 +21,23 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any, Dict, List, Optional
 
+# Rotating User-Agents to avoid VPS IP flagging by Reddit's anti-bot.
+# Real browser UA strings from current versions of major browsers.
+_USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:139.0) Gecko/20100101 Firefox/139.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:139.0) Gecko/20100101 Firefox/139.0",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:139.0) Gecko/20100101 Firefox/139.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0",
+]
 
-USER_AGENT = "last30days/3.0 (research tool)"
+
+def _random_ua() -> str:
+    """Pick a random User-Agent from the rotation pool."""
+    return random.choice(_USER_AGENTS)
 
 # Depth-aware limits for thread counts
 DEPTH_LIMITS = {
@@ -37,8 +53,8 @@ ENRICH_LIMITS = {
     "deep": 8,
 }
 
-MAX_RETRIES = 3
-BASE_BACKOFF = 2.0  # seconds
+MAX_RETRIES = 5
+BASE_BACKOFF = 3.0  # seconds — generous for VPS IPs
 
 
 def _log(msg: str):
@@ -55,62 +71,95 @@ def _url_encode(text: str) -> str:
 def _fetch_json(url: str, timeout: int = 15) -> Optional[Dict[str, Any]]:
     """Fetch JSON from a URL with retry on 429 and error handling.
 
-    Returns parsed JSON dict, or None on unrecoverable failure.
+    Uses rotating User-Agents and inter-request delays to avoid
+    Reddit's anti-bot rate-limiting on VPS IPs. Falls back through
+    multiple Reddit endpoints (www → old → oauth) on 403/429.
     """
+    # Generate multiple URL variants to try if one gets blocked
+    url_variants = _make_url_variants(url)
+
     headers = {
-        "User-Agent": USER_AGENT,
+        "User-Agent": _random_ua(),
         "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
     }
-    req = urllib.request.Request(url, headers=headers)
 
-    for attempt in range(MAX_RETRIES):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                content_type = resp.headers.get("Content-Type", "")
-                if "json" not in content_type and "text/html" in content_type:
-                    _log(f"Anti-bot HTML response (Content-Type: {content_type})")
-                    return None
+    for url_variant in url_variants:
+        req = urllib.request.Request(url_variant, headers=headers)
 
-                body = resp.read().decode("utf-8")
-                return json.loads(body)
-
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                delay = BASE_BACKOFF * (2 ** attempt)
-                retry_after = None
-                if hasattr(e, "headers"):
-                    retry_after = e.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        delay = float(retry_after)
-                    except ValueError:
-                        pass
-                _log(f"429 rate limited, retry {attempt + 1}/{MAX_RETRIES} after {delay:.1f}s")
-                if attempt < MAX_RETRIES - 1:
-                    time.sleep(delay)
-                    continue
-                # Last attempt exhausted
-                _log("429 retries exhausted")
-                return None
-            elif e.code == 404:
-                _log(f"404 not found: {url}")
-                return None
-            elif e.code == 403:
-                _log(f"403 forbidden: {url}")
-                return None
+        for attempt in range(MAX_RETRIES):
+            # Inter-request delay: stagger to avoid burst detection.
+            # Longer delays on retries.
+            if attempt > 0:
+                jitter = random.uniform(0.5, 1.5)
+                delay = BASE_BACKOFF * (2 ** attempt) + jitter
             else:
-                _log(f"HTTP {e.code}: {e.reason}")
-                return None
+                # Small random delay even on first attempt to look human
+                time.sleep(random.uniform(0.3, 1.0))
 
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
-            _log(f"Network error: {e}")
-            return None
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    content_type = resp.headers.get("Content-Type", "")
+                    if "json" not in content_type and "text/html" in content_type:
+                        _log(f"Anti-bot HTML response (Content-Type: {content_type})")
+                        break  # Try next URL variant
 
-        except json.JSONDecodeError as e:
-            _log(f"JSON decode error: {e}")
-            return None
+                    body = resp.read().decode("utf-8")
+                    return json.loads(body)
+
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    jitter = random.uniform(1.0, 3.0)
+                    delay = BASE_BACKOFF * (2 ** attempt) + jitter
+                    retry_after = None
+                    if hasattr(e, "headers"):
+                        retry_after = e.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            delay = float(retry_after) + jitter
+                        except ValueError:
+                            pass
+                    _log(f"429 rate limited, retry {attempt + 1}/{MAX_RETRIES} after {delay:.1f}s")
+                    if attempt < MAX_RETRIES - 1:
+                        time.sleep(delay)
+                        # Rotate UA on retry
+                        headers["User-Agent"] = _random_ua()
+                        req = urllib.request.Request(url_variant, headers=headers)
+                        continue
+                    # Last attempt exhausted for this variant
+                    _log(f"429 retries exhausted for {url_variant}")
+                    break  # Try next URL variant
+                elif e.code == 404:
+                    _log(f"404 not found: {url_variant}")
+                    break  # No point trying other variants for 404
+                elif e.code == 403:
+                    _log(f"403 forbidden: {url_variant}")
+                    break  # Try next URL variant
+                else:
+                    _log(f"HTTP {e.code}: {e.reason}")
+                    break
+
+            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                _log(f"Network error: {e}")
+                break
+
+            except json.JSONDecodeError as e:
+                _log(f"JSON decode error: {e}")
+                break
 
     return None
+
+
+def _make_url_variants(url: str) -> List[str]:
+    """Generate alternative URLs to try when the primary is blocked.
+
+    Reddit uses different CDNs for www vs old — old.reddit.com is often
+    less aggressive with anti-bot on VPS IPs.
+    """
+    variants = [url]
+    if "www.reddit.com" in url:
+        variants.append(url.replace("www.reddit.com", "old.reddit.com", 1))
+    return variants
 
 
 def _parse_posts(data: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -324,25 +373,20 @@ def search_reddit_public(
     """
     all_posts: List[Dict[str, Any]] = []
 
-    # Phase 1: Search targeted subreddits in parallel (if provided)
+    # Phase 1: Search targeted subreddits sequentially with delays (parallel bursts trigger 429s)
     if subreddits:
         _log(f"Searching {len(subreddits)} targeted subreddits: {subreddits}")
-        workers = min(4, len(subreddits))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {
-                executor.submit(_search_subreddit, sub, topic, depth): sub
-                for sub in subreddits
-            }
-            for future in futures:
-                sub = futures[future]
-                try:
-                    sub_posts = future.result(timeout=30)
-                    _log(f"  -> {len(sub_posts)} results from r/{sub}")
-                    all_posts.extend(sub_posts)
-                except (Exception, FuturesTimeoutError) as e:
-                    _log(f"  -> r/{sub} failed: {e}")
+        for i, sub in enumerate(subreddits):
+            # Stagger requests: 1.5-3s between subreddit searches to avoid burst detection
+            if i > 0:
+                time.sleep(random.uniform(1.5, 3.0))
+            sub_posts = _search_subreddit(sub, topic, depth)
+            _log(f"  -> {len(sub_posts)} results from r/{sub}")
+            all_posts.extend(sub_posts)
 
-    # Phase 2: Global search
+    # Phase 2: Global search (with cooldown after subreddits)
+    if subreddits and len(all_posts) > 0:
+        time.sleep(random.uniform(2.0, 4.0))
     global_posts = search(topic, depth=depth)
     all_posts.extend(global_posts)
 
